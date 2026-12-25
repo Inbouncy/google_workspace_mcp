@@ -172,7 +172,9 @@ async def test_success_then_cancel_handoff_deletes_orphaned_file(isolated, exit_
 
 # 3. The abandoned-result callback swallows and logs filesystem errors.
 @pytest.mark.asyncio
-async def test_abandoned_result_callback_handles_unlink_error(isolated, exit_signal, caplog, monkeypatch):
+async def test_abandoned_result_callback_handles_unlink_error(
+    isolated, exit_signal, caplog, monkeypatch
+):
     loop = asyncio.get_running_loop()
     loop_errors = []
     loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
@@ -216,7 +218,9 @@ async def test_abandoned_result_callback_handles_unlink_error(isolated, exit_sig
 # 4. Cleanup failure in the worker: original error wins, slot is released,
 #    and a later download still runs.
 @pytest.mark.asyncio
-async def test_worker_cleanup_failure_keeps_original_error_and_frees_slot(isolated, caplog, monkeypatch):
+async def test_worker_cleanup_failure_keeps_original_error_and_frees_slot(
+    isolated, caplog, monkeypatch
+):
     def script(fh, n):
         raise RuntimeError("network died")
 
@@ -241,7 +245,9 @@ async def test_worker_cleanup_failure_keeps_original_error_and_frees_slot(isolat
         leftover.unlink()
 
     with patch("gdrive.drive_helpers.MediaIoBaseDownload", _scripted(_one_chunk)):
-        path = await asyncio.wait_for(dh._download_file_to_temp(_service(), "f2"), HANG_GUARD_S)
+        path = await asyncio.wait_for(
+            dh._download_file_to_temp(_service(), "f2"), HANG_GUARD_S
+        )
     assert path.read_bytes() == b"ok"
     path.unlink()
     await _assert_slots_free()
@@ -254,7 +260,9 @@ async def test_worker_cleanup_failure_keeps_original_error_and_frees_slot(isolat
     [(10.0, False), (10.5, True)],
     ids=["final-chunk-at-deadline-succeeds", "final-chunk-past-deadline-fails"],
 )
-async def test_deadline_checked_after_final_chunk(isolated, monkeypatch, final_chunk_ends_at, expect_error):
+async def test_deadline_checked_after_final_chunk(
+    isolated, monkeypatch, final_chunk_ends_at, expect_error
+):
     clock = {"now": 0.0}
     monkeypatch.setattr(dh, "_monotonic", lambda: clock["now"])
     monkeypatch.setattr(dh, "DOWNLOAD_MAX_SECONDS", 10.0)
@@ -324,7 +332,9 @@ async def test_cancel_while_queued_leaves_nothing_behind(isolated):
 # 8. Cancellation exactly at the slot-acquisition handoff (Python 3.11 runtime).
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ticks_between_grant_and_cancel", [0, 1, 2, 3, 5, 8])
-async def test_cancel_at_slot_handoff_never_leaks(isolated, ticks_between_grant_and_cancel):
+async def test_cancel_at_slot_handoff_never_leaks(
+    isolated, ticks_between_grant_and_cancel
+):
     slots = dh._get_download_slots()
     await slots.acquire()
     Fake = _scripted(_one_chunk)
@@ -393,7 +403,9 @@ async def test_concurrent_requests_respect_limit(isolated, monkeypatch, limit):
 
     with patch("gdrive.drive_helpers.MediaIoBaseDownload", Tracking):
         paths = await asyncio.wait_for(
-            asyncio.gather(*(dh._download_file_to_temp(_service(), f"f{i}") for i in range(5))),
+            asyncio.gather(
+                *(dh._download_file_to_temp(_service(), f"f{i}") for i in range(5))
+            ),
             HANG_GUARD_S,
         )
     assert len(paths) == 5

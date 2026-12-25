@@ -1119,7 +1119,9 @@ def _abandon_acquire(acquire: "asyncio.Future[bool]", slots: asyncio.Semaphore) 
         acquire.add_done_callback(_release_if_granted)
 
 
-def _release_slot_threadsafe(loop: asyncio.AbstractEventLoop, slots: asyncio.Semaphore) -> None:
+def _release_slot_threadsafe(
+    loop: asyncio.AbstractEventLoop, slots: asyncio.Semaphore
+) -> None:
     try:
         loop.call_soon_threadsafe(slots.release)
     except RuntimeError:
@@ -1158,7 +1160,9 @@ def _download_worker(
             )
             while True:
                 if abandoned.is_set():
-                    raise DownloadAbandoned(f"Drive download {file_id} abandoned by caller")
+                    raise DownloadAbandoned(
+                        f"Drive download {file_id} abandoned by caller"
+                    )
                 _status, done = downloader.next_chunk()
                 # Checked after every chunk, the final one included, so a
                 # download that crosses the deadline never reports success.
@@ -1193,7 +1197,9 @@ def _discard_abandoned_result(fut: "asyncio.Future[Path]") -> None:
     except Exception as cleanup_error:
         # Runs as a loop callback: an exception here would only surface as an
         # unhandled "Exception in callback" error, so log it instead.
-        logger.warning(f"[download] failed to remove abandoned download: {cleanup_error}")
+        logger.warning(
+            f"[download] failed to remove abandoned download: {cleanup_error}"
+        )
 
 
 # Mapping of file extensions to source MIME types for Google Docs conversion
