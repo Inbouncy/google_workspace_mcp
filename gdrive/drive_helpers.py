@@ -12,7 +12,10 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
+import threading
+import time
 import zipfile
 import zlib
 from pathlib import Path
@@ -955,8 +958,63 @@ async def _download_url_to_bytes(url: str) -> Tuple[BinaryIO, Optional[str]]:
         raise
 
 
+def _env_int(name: str, default: int, minimum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    value = int(raw)
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {raw!r}")
+    return value
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    value = float(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {raw!r}")
+    return value
+
+
 # Bytes held in memory per streamed download chunk.
-STREAMED_DOWNLOAD_CHUNK_SIZE_BYTES = 8 * 1024 * 1024
+STREAMED_DOWNLOAD_CHUNK_SIZE_BYTES = _env_int(
+    "WORKSPACE_MCP_DOWNLOAD_CHUNK_BYTES", 8 * 1024 * 1024, 256 * 1024
+)
+# Streamed Drive downloads allowed to run at once in this process. Each one
+# holds a chunk buffer plus transport state, so bursts of parallel downloads
+# are what push a small instance over its memory limit.
+MAX_CONCURRENT_DOWNLOADS = _env_int("WORKSPACE_MCP_MAX_CONCURRENT_DOWNLOADS", 1, 1)
+# How long a download waits for a free slot before giving up.
+DOWNLOAD_QUEUE_TIMEOUT_S = _env_float("WORKSPACE_MCP_DOWNLOAD_QUEUE_TIMEOUT_S", 300.0)
+# Total time one download may take, checked after every chunk returns.
+DOWNLOAD_MAX_SECONDS = _env_float("WORKSPACE_MCP_DOWNLOAD_MAX_SECONDS", 900.0)
+
+# Patched in tests for a deterministic clock.
+_monotonic = time.monotonic
+
+_download_slots: Optional[asyncio.Semaphore] = None
+
+
+class DownloadQueueTimeout(RuntimeError):
+    """No download slot freed up within DOWNLOAD_QUEUE_TIMEOUT_S."""
+
+
+class DownloadAbandoned(RuntimeError):
+    """The caller went away; the worker stopped before the next chunk."""
+
+
+class DownloadDeadlineExceeded(RuntimeError):
+    """The download ran past DOWNLOAD_MAX_SECONDS."""
+
+
+def _get_download_slots() -> asyncio.Semaphore:
+    """Process-wide download slots, created lazily on the running loop."""
+    global _download_slots
+    if _download_slots is None:
+        _download_slots = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+    return _download_slots
 
 
 def _media_request(service, file_id: str, export_mime_type: Optional[str]):
@@ -990,24 +1048,158 @@ async def _download_file_to_temp(
     Peak memory is one chunk rather than one copy of the file, so downloading a
     multi-gigabyte file no longer exhausts RAM (see #994). The caller owns the
     returned path and must move or delete it.
+
+    At most MAX_CONCURRENT_DOWNLOADS run at once per process. Once a slot is
+    taken, the worker thread owns both the slot and the temp file until it
+    exits: a caller that times out or is cancelled (even repeatedly) returns at
+    once, and the worker stops after its current chunk, deletes the file and
+    only then frees the slot.
     """
-    tmp_file = NamedTemporaryFile(prefix="wsmcp_dl_", delete=False)
-    tmp_path = Path(tmp_file.name)
-    loop = asyncio.get_event_loop()
+    slots = _get_download_slots()
+    await _acquire_download_slot(slots)
+
+    # No await between taking the slot and handing it to the worker, so a
+    # cancellation cannot land in between.
+    loop = asyncio.get_running_loop()
+    abandoned = threading.Event()
     try:
-        with tmp_file:
+        fut = loop.run_in_executor(
+            None,
+            _download_worker,
+            abandoned,
+            loop,
+            slots,
+            service,
+            file_id,
+            export_mime_type,
+        )
+    except BaseException:
+        slots.release()  # the worker never started, so the slot is still ours
+        raise
+
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        abandoned.set()  # worker stops before its next chunk
+        # If the worker already succeeded, nobody will move its file now.
+        fut.add_done_callback(_discard_abandoned_result)
+        # No await below, so a second cancellation has nothing to interrupt.
+        raise
+
+
+async def _acquire_download_slot(slots: asyncio.Semaphore) -> None:
+    """Wait for a download slot without leaking it on timeout or cancellation."""
+    acquire = asyncio.ensure_future(slots.acquire())
+    try:
+        done, _pending = await asyncio.wait({acquire}, timeout=DOWNLOAD_QUEUE_TIMEOUT_S)
+    except BaseException:
+        _abandon_acquire(acquire, slots)
+        raise
+    if not done:
+        _abandon_acquire(acquire, slots)
+        raise DownloadQueueTimeout(
+            "Another Drive download is in progress on this server; waited "
+            f"{DOWNLOAD_QUEUE_TIMEOUT_S:.0f}s for it to finish. Retry shortly, "
+            "or download files one at a time."
+        )
+    acquire.result()
+
+
+def _abandon_acquire(acquire: "asyncio.Future[bool]", slots: asyncio.Semaphore) -> None:
+    """Give back a slot the caller will never use, whenever it is granted."""
+
+    def _release_if_granted(fut: "asyncio.Future[bool]") -> None:
+        if not fut.cancelled() and fut.exception() is None:
+            slots.release()
+
+    if acquire.done():
+        _release_if_granted(acquire)
+    else:
+        acquire.cancel()
+        acquire.add_done_callback(_release_if_granted)
+
+
+def _release_slot_threadsafe(
+    loop: asyncio.AbstractEventLoop, slots: asyncio.Semaphore
+) -> None:
+    try:
+        loop.call_soon_threadsafe(slots.release)
+    except RuntimeError:
+        # The loop is closed (process shutting down); nothing left to admit.
+        logger.debug("[download] event loop closed before slot release")
+
+
+def _download_worker(
+    abandoned: threading.Event,
+    loop: asyncio.AbstractEventLoop,
+    slots: asyncio.Semaphore,
+    service,
+    file_id: str,
+    export_mime_type: Optional[str],
+) -> Path:
+    """Download into a temp file. Runs in an executor thread.
+
+    Owns the temp file and the download slot from start to exit. Neither the
+    socket timeout nor the checks below interrupt a next_chunk() call already
+    in progress: each socket operation is bounded by the transport timeout
+    (WORKSPACE_MCP_GOOGLE_API_TIMEOUT_SECONDS on the httplib2 transport the
+    services are built with), and abandonment and the total deadline are
+    checked only between chunks. The slot is therefore held until the
+    in-flight chunk returns.
+    """
+    tmp_path: Optional[Path] = None
+    succeeded = False
+    try:
+        started = _monotonic()
+        with NamedTemporaryFile(prefix="wsmcp_dl_", delete=False) as fh:
+            tmp_path = Path(fh.name)
             downloader = MediaIoBaseDownload(
-                tmp_file,
+                fh,
                 _media_request(service, file_id, export_mime_type),
                 chunksize=STREAMED_DOWNLOAD_CHUNK_SIZE_BYTES,
             )
-            done = False
-            while not done:
-                _status, done = await loop.run_in_executor(None, downloader.next_chunk)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return tmp_path
+            while True:
+                if abandoned.is_set():
+                    raise DownloadAbandoned(
+                        f"Drive download {file_id} abandoned by caller"
+                    )
+                _status, done = downloader.next_chunk()
+                # Checked after every chunk, the final one included, so a
+                # download that crosses the deadline never reports success.
+                if _monotonic() - started > DOWNLOAD_MAX_SECONDS:
+                    raise DownloadDeadlineExceeded(
+                        f"Drive download {file_id} exceeded {DOWNLOAD_MAX_SECONDS:.0f}s"
+                    )
+                if done:
+                    break
+        succeeded = True
+        return tmp_path
+    finally:
+        try:
+            if tmp_path is not None and (not succeeded or abandoned.is_set()):
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception as cleanup_error:
+                    # Never mask the original failure with a cleanup failure.
+                    logger.warning(
+                        f"[download] failed to remove temp file {tmp_path}: {cleanup_error}"
+                    )
+        finally:
+            _release_slot_threadsafe(loop, slots)
+
+
+def _discard_abandoned_result(fut: "asyncio.Future[Path]") -> None:
+    """Delete a temp file the worker finished after its caller went away."""
+    try:
+        if fut.cancelled() or fut.exception() is not None:
+            return
+        Path(fut.result()).unlink(missing_ok=True)
+    except Exception as cleanup_error:
+        # Runs as a loop callback: an exception here would only surface as an
+        # unhandled "Exception in callback" error, so log it instead.
+        logger.warning(
+            f"[download] failed to remove abandoned download: {cleanup_error}"
+        )
 
 
 # Mapping of file extensions to source MIME types for Google Docs conversion
